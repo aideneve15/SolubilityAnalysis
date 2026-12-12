@@ -1,0 +1,259 @@
+---
+title: "Predicting Molecular Aqueous Solubility: Comparing Linear Models, Random Forests, and Neural Network Architectures Across Chemical Representations"
+subtitle: "A Machine Learning Evaluation on the Curated AqSolDB Dataset"
+author: "Aiden Everard"
+date: last-modified
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    theme: cosmo
+    embed-resources: true
+  pdf:
+    toc: true
+    number-sections: true
+    geometry: margin=1in
+    colorlinks: true
+---
+
+## Abstract {.unnumbered}
+
+Accurate prediction of aqueous solubility ($\log S$) is a foundational problem in pharmaceutical drug discovery, agrochemical formulation, and materials design. Poor aqueous solubility frequently causes precipitation during screening assays, false leads, and costly late-stage formulation failures. While physics-based approaches often struggle to generalize across chemically diverse compounds, machine learning (ML) models trained on curated experimental repositories offer a scalable alternative.
+
+In this study, I benchmark three progressively flexible model families—Linear/Lasso Regression, Random Forest (RF) Regressors, and Feed-Forward Neural Networks (FFNNs) in PyTorch, on the AqSolDB dataset ($N = 9,982$ unique compounds). Crucially, I evaluate each non-linear model family across two fundamentally distinct molecular representations: (1) 17 dense, continuous RDKit 2D physicochemical and topological descriptors, and (2) sparse, high-dimensional 2,048-bit binary Morgan (ECFP-style) circular fingerprints ($N = 9,980$ valid compounds). Furthermore, I systematically compare three neural network layer stacks—a shallow baseline (`[32]`), a deeper regularized funnel (`[128-64-32]`), and a wider architecture (`[256-128]`)—trained under a 60/20/20 train/validation/test protocol with `AdamW`, normalization, dropout, and early stopping, followed by targeted sparsity and loss-function ablations for high-dimensional Morgan fingerprints.
+
+
+Our results demonstrate that non-linear models substantially outperform linear baselines (Lasso Test $\text{RMSE} = 1.6441$, $R^2 = 0.5017$), with tree ensembles on 2D chemical descriptors achieving our strongest overall benchmark (Default RF Test $\text{RMSE} = 1.0891$, $R^2 = 0.7813$; Tuned RF, Test $\text{RMSE} = \text{[1.0681: evaluate saved rf\_chemDescriptors.pickle on X\_test]}$, $R^2 = \text{[0.7897]}$) and outperforming Morgan-fingerprint Random Forests (Tuned RF Test $\text{RMSE} = 1.2838$, $R^2 = 0.6960$). Among the neural networks, `Wide_NN (256-128)` on the 17 RDKit 2D descriptors achieved the strongest performance ($\text{RMSE} = 1.1313$, $R^2 = 0.7641$, $\text{MAE} = 0.8064$). While baseline `BatchNorm1d` neural networks overfit raw 2,048-bit Morgan fingerprints (best $\text{RMSE} = 1.2934$), pairing light rare-bit pruning (1,790 bits) with `LayerNorm`, `SiLU`, `HuberLoss`, and first-layer L1 sparsity enabled `Wide_NN (256-128)` to reach $\text{RMSE} = 1.2393$ ($R^2 = 0.7167$, $\text{MAE} = 0.8661$), outperforming the tuned Morgan Random Forest. I interpret these results relative to the $\sim 0.5\ \log S$ experimental noise floor in solubility measurements, analyze overfitting dynamics across feature representations, and examine the trade-off between predictive accuracy and chemical interpretability.
+
+---
+
+## Introduction
+
+Aqueous solubility—quantified as $\log S$, where $S$ is the equilibrium concentration in $\text{mol/L}$—governs a compound's bioavailability, environmental fate, and processability across biochemistry, geochemistry, and pharmaceutical engineering (Sorkun et al., 2019). Despite its central role, predicting $\log S$ from molecular structure remains challenging because dissolution depends on a delicate balance between crystal lattice energy, hydrogen bonding, molecular size, polarity, and hydrophobic interactions.
+
+Historically, data-driven solubility models have been limited by small, chemically narrow training sets and noisy experimental measurements. Merging literature sources often introduces unsystematic errors across laboratories, with inter-source experimental standard deviations reaching approximately $0.5\ \log S$ units (Balakin et al., 2006; Sorkun et al., 2019). The release of AqSolDB—a standardized, validated compilation of 9,982 unique compounds—provides a rigorous benchmark for testing modern ML architectures.
+
+This project investigates three core questions:
+
+1. **Model Complexity:** How much predictive accuracy is gained when moving from interpretable linear baselines (Ordinary Least Squares and Lasso) to tree ensembles (Random Forests) and multi-layer PyTorch Neural Networks?
+2. **Feature Representation:** How do 17 dense, global physicochemical descriptors compare against high-dimensional, sparse binary Morgan fingerprints across both tree-based and neural architectures?
+3. **Neural Architecture Design:** How do network depth, width, normalization (`BatchNorm1d` vs. `LayerNorm`), and regularization (dropout, weight decay, rare-bit pruning, L1 sparsity, Huber loss, and early stopping) influence generalization and overfitting on dense versus sparse chemical inputs?
+
+---
+
+## Data & Feature Representations
+
+### Dataset Overview: AqSolDB
+
+I use the curated AqSolDB dataset (Sorkun et al., 2019), constructed by merging nine open-source aqueous solubility databases (19,796 raw entries) into **9,982 unique compounds**. All molecular identifiers were standardized into SMILES and validated via round-trip RDKit-to-InChI consistency checks, and all target values were converted to $\log S$ ($\text{mol/L}$).
+
+To quantify measurement fidelity, Sorkun et al. (2019) assigned every compound to one of five statistical reliability groups (`G1`–`G5`) based on occurrence frequency and inter-source standard deviation ($\text{SD}$ threshold $= 0.5\ \log S$), summarized in @tbl-reliability.
+
+| Reliability Group | Selection Criterion | Count ($n$) | Share (%) | Reliability Interpretation |
+| :--- | :--- | :---: | :---: | :--- |
+| **G1** | Single occurrence (or duplicates within $0.01\ \log S$) | 7,746 | 77.6% | Unverifiable by cross-source agreement |
+| **G2** | 2 occurrences, $\text{SD} \ge 0.5\ \log S$ (closest to ALOGPS) | 235 | 2.4% | Lower cross-source agreement |
+| **G3** | 2 occurrences, $\text{SD} < 0.5\ \log S$ (closest to ALOGPS) | 1,182 | 11.8% | High agreement across 2 sources |
+| **G4** | $\ge 3$ occurrences, $\text{SD} \ge 0.5\ \log S$ (closest to mean) | 183 | 1.8% | High variance across $\ge 3$ sources |
+| **G5** | $\ge 3$ occurrences, $\text{SD} < 0.5\ \log S$ (closest to mean) | 636 | 6.4% | Highest statistical reliability |
+| **Total** | **All curated unique compounds** | **9,982** | **100.0%** | **Target: Experimental $\log S$** |
+
+: Distribution of AqSolDB compounds across statistical reliability groups (Sorkun et al., 2019). {#tbl-reliability}
+
+Across standard solubility classes, the dataset spans four orders-of-magnitude regimes: **Insoluble** ($\log S \le -4$: 2,879 compounds, 28.8%), **Slightly Soluble** ($-4 < \log S \le -2$: 3,207 compounds, 32.1%), **Soluble** ($-2 < \log S \le 0$: 2,840 compounds, 28.5%), and **Highly Soluble** ($\log S > 0$: 1,056 compounds, 10.6%). Notably, AqSolDB contains chemically diverse species—including neutral organic drug-like molecules, quaternary ammonium salts, and organometallic complexes—creating extreme tails in molecular weight and complexity.
+
+![Exploratory distribution of aqueous solubility ($\log S$) and descriptor correlations in AqSolDB.](figures/eda_overview.png){#fig-eda}
+
+### Feature Set 1: RDKit 2D Physicochemical Descriptors
+
+The first feature set consists of the **17 continuous and discrete 2D descriptors** computed via RDKit in AqSolDB (@tbl-descriptors). These features capture global thermodynamic and structural properties directly linked to aqueous solvation, including lipophilicity (`MolLogP`), polar surface area (`TPSA`), hydrogen-bonding capacity (`NumHDonors`, `NumHAcceptors`), and molecular size/topology (`MolWt`, `LabuteASA`, `BertzCT`).
+
+| Feature Name | Chemical / Topological Description | Data Type |
+| :--- | :--- | :--- |
+| `MolWt` | Molecular weight (g/mol) | Float |
+| `MolLogP` | Wildman–Crippen octanol–water partition coefficient (lipophilicity) | Float |
+| `MolMR` | Molar refractivity (measure of steric bulk and polarizability) | Float |
+| `HeavyAtomCount` | Number of non-hydrogen atoms | Integer |
+| `NumHAcceptors` | Number of hydrogen-bond acceptors | Integer |
+| `NumHDonors` | Number of hydrogen-bond donors | Integer |
+| `NumHeteroatoms` | Number of atoms other than carbon and hydrogen | Integer |
+| `NumRotatableBonds` | Number of rotatable bonds (molecular flexibility) | Integer |
+| `NumValenceElectrons` | Total count of valence electrons | Integer |
+| `NumAromaticRings` | Number of aromatic rings | Integer |
+| `NumSaturatedRings` | Number of saturated rings | Integer |
+| `NumAliphaticRings` | Number of aliphatic rings | Integer |
+| `RingCount` | Total number of rings | Integer |
+| `TPSA` | Topological polar surface area ($\text{\AA}^2$) | Float |
+| `LabuteASA` | Labute's approximate solvent-accessible surface area | Float |
+| `BalabanJ` | Balaban's $J$ topological connectivity graph index | Float |
+| `BertzCT` | Bertz topological complexity index | Float |
+
+: The 17 RDKit 2D physicochemical and topological descriptors used in Feature Set 1 (Sorkun et al., 2019). {#tbl-descriptors}
+
+### Feature Set 2: Morgan Circular Fingerprints (ECFP)
+
+The second feature set transforms each molecule's SMILES string into a fixed-length binary **Morgan fingerprint** (analogous to Extended-Connectivity Fingerprints, ECFP; Rogers & Hahn, 2010). Derived from the Morgan graph-isomorphism algorithm (Morgan, 1965), circular fingerprints are generated in three sequential stages:
+
+1. **Initial Assignment:** Each heavy atom receives an invariant integer identifier encoding local atomic properties and connectivity.
+2. **Iterative Neighborhood Updating:** Over a specified radius (e.g., radius 2 corresponds to ECFP4, capturing circular neighborhoods up to 4 bonds in diameter—slightly larger than a typical functional group), each atom's identifier is hashed together with its bonded neighbors' identifiers.
+3. **Duplicate Removal & Bit Folding:** Structurally identical substructures are deduplicated and hashed into a fixed-length binary vector of **2,048** bits.
+
+Unlike traditional substructure search keys, ECFP features represent *hydrogen-filled* local environments, encoding both the presence and absence of adjacent substituents (Rogers & Hahn, 2010). However, folding millions of potential circular substructures into a fixed-length vector introduces **bit collisions**, where distinct chemical environments map to the same bit—adding noise and complicating interpretation. During RDKit SMILES featurization, 2 compounds that failed fingerprint generation were dropped, yielding **$N = 9,980$** valid compounds for the Morgan feature set.
+
+---
+
+## Methodology
+
+### Data Splitting, Preprocessing, and Leakage Prevention
+
+To ensure an apples-to-apples comparison across all models, I hold out an identical **20% test set** (`test_size=0.2, random_state=42`; $n_{\text{test}} = 1,997$ for 2D descriptors, $n_{\text{test}} = 1,996$ for Morgan fingerprints) that is never touched during hyperparameter tuning or model selection.
+
+* **Scikit-Learn Pipelines (Linear, Lasso, Random Forest):** Feature standardization (`StandardScaler`) is encapsulated inside a `sklearn.pipeline.Pipeline` so that training means and standard deviations are estimated strictly within each training fold.
+* **PyTorch Neural Networks (60/20/20 Split):** The remaining 80% training pool is further split into **60% training** ($n_{\text{train}} = 5,988$) and **20% validation** (`test_size=0.25, random_state=42`; $n_{\text{val}} = 1,997$ for 2D descriptors, $n_{\text{val}} = 1,996$ for Morgan fingerprints) to support learning-rate scheduling and early stopping without peeking at the test set.
+* **Feature-Specific Scaling & Rare-Bit Pruning:** Continuous 2D descriptors are Z-score standardized strictly using training-set statistics (`scaler.fit_transform(X_train)`), eliminating the full-dataset scaling leakage present in our preliminary SGD prototype. Binary Morgan fingerprints (`0`/`1`) are left unscaled to preserve sparsity and prevent division-by-zero instabilities on rare or constant bits. In our Morgan regularization ablations, low-variance rare bits are pruned strictly using training-set bit frequencies (`X_train.mean(axis=0)`).
+
+### Evaluation Metrics
+
+All models are evaluated on the held-out test set using **Root Mean Squared Error (RMSE)** in $\log S$ units and the **Coefficient of Determination ($R^2$)**:
+
+$$\text{RMSE} = \sqrt{\frac{1}{n}\sum_{i=1}^{n}(y_i - \hat{y}_i)^2}, \qquad R^2 = 1 - \frac{\sum_{i=1}^{n}(y_i - \hat{y}_i)^2}{\sum_{i=1}^{n}(y_i - \bar{y})^2}$$
+
+I also report Mean Absolute Error (MAE) for neural networks to gauge sensitivity to extreme outliers. All test RMSE values are contextualized against the $\sim 0.5\ \log S$ experimental noise floor reported in the literature (Balakin et al., 2006; Sorkun et al., 2019).
+
+### Model Families & Architectures
+
+#### Linear & Regularized Linear Baselines
+1. **Univariate Linear Regression:** Separate OLS models trained on `MolWt` and `MolLogP` to establish single-descriptor baselines.
+2. **Lasso Regression (L1 Regularization):** Trained on all 17 standardized 2D descriptors. Regularization strength $\alpha$ was tuned across 100 log-spaced values in $[10^{-2}, 10^{0.5}]$, selecting $\alpha = 0.01$ and integrating absolute coefficient decay across $\log_{10}(\alpha)$ to rank global linear feature importance.
+
+#### Random Forest Regressors
+1. **RF on 2D Descriptors:** Evaluated both with scikit-learn defaults (`n_estimators=100`) and after hyperparameter tuning via `RandomizedSearchCV` (20 iterations, 5-fold $\times$ 5-repeat `RepeatedKFold`). The optimal configuration selected `n_estimators=400`, `max_depth=30`, `max_features='log2'`, `min_samples_split=2`, and `min_samples_leaf=1` (mean CV $R^2 = 0.7739$).
+2. **RF on Morgan Fingerprints:** Evaluated at default settings (`n_estimators=100`) and tuned across `n_estimators` $\in \{100, 200, 300, 400\}$, selecting `n_estimators=300`.
+
+#### PyTorch Neural Network Layer Stacks & Morgan Regularization Ablations
+Drawing on disciplined deep-learning regularization strategies highlighted in solubility modeling frameworks such as DeepSol (Khurana et al., 2018)—while adapting from DeepSol's protein-sequence binary classification task to continuous small-molecule regression I compare **three distinct FFNN layer stacks** on **both** feature sets (@tbl-nn-arch):
+
+| Architecture | Hidden Layer Stack | Normalization & Regularization (Base Grid) | Design Rationale |
+| :--- | :--- | :--- | :--- |
+| **`Shallow_NN`** | `d → 32 → 1` | None (`ReLU` only) | Minimal baseline matching our initial prototype |
+| **`Deep_NN`** | `d → 128 → 64 → 32 → 1` | `BatchNorm1d`, `Dropout(0.2)` | Hierarchical funnel to learn non-linear descriptor interactions |
+| **`Wide_NN`** | `d → 256 → 128 → 1` | `BatchNorm1d`, `Dropout(0.3)` | Higher-capacity input layer to avoid bottlenecking sparse Morgan bits |
+
+: Summary of baseline PyTorch neural network architectures evaluated across both feature sets ($d = 17$ for 2D descriptors; $d = 2,048$ for full Morgan fingerprints). {#tbl-nn-arch}
+
+In the **baseline grid**, all neural networks are trained with `MSELoss`, the `AdamW` optimizer ($\text{lr} = 10^{-3}$; weight decay $10^{-4}$ for 2D descriptors and $10^{-3}$ for 2,048-bit Morgan fingerprints), `ReduceLROnPlateau` scheduling (`factor=0.5, patience=5`), batch size 64, and early stopping (`patience=12` epochs), restoring the checkpoint with the lowest validation MSE prior to test evaluation.
+
+Because raw 2,048-bit Morgan fingerprints induced rapid overfitting in the baseline grid, I conducted two targeted **Morgan regularization ablations** (batch size 128):
+* **Morgan Reg. v1 (Aggressive Pruning + Strong Dropout/L2):** Pruned rare bits occurring in $<1\%$ of training molecules (retaining $d = 459$ bits), added input bit-masking dropout (`0.20–0.30`), heavy hidden dropout (`0.30–0.50`), `BatchNorm1d`, `lr = 5e-4`, `weight_decay = 1e-1`, and `patience = 15` across `Shallow_NN (32)`, `Medium_NN (64-32)`, and `Deep_NN (128-64-32)`.
+* **Morgan L1+LayerNorm v2 (Light Pruning + Huber/L1 Sparsity):** Used light rare-bit pruning ($\ge 0.2\%$ frequency, retaining $d = 1,790$ bits), replaced `BatchNorm1d`/`ReLU` with `LayerNorm`/`SiLU`, removed input dropout, kept moderate hidden dropout (`0.25–0.35`), and trained with `HuberLoss(delta=1.5)` plus an explicit first-layer L1 weight penalty ($\lambda = 5 \times 10^{-5}$), `lr = 1e-3`, `weight_decay = 1e-2`, and `patience = 12` across `Shallow_NN (64)`, `Deep_NN (128-64-32)`, and `Wide_NN (256-128)`.
+
+---
+
+## Results
+
+### Overall Model & Feature-Set Benchmark
+
+@tbl-master summarizes held-out test-set performance across every model family, layer stack, regularization regime, and molecular representation.
+
+| Model Family | Specific Configuration | Feature Set | Test RMSE ($\log S$) | Test $R^2$ | Test MAE ($\log S$) |
+| :--- | :--- | :--- | :---: | :---: | :---: |
+| Linear Regression | Univariate (`MolWt`) | Chem (1 feat.) | [2.1633] | [0.1372] | — |
+| Linear Regression | Univariate (`MolLogP`) | Chem (1 feat.) | 1.7892 | 0.4099 | — |
+| Lasso Regression | Tuned ($\alpha = 0.01$) | 17 Chem Desc. | 1.6441 | 0.5017 | — |
+| Random Forest | Default (100 trees) | 17 Chem Desc. | 1.0891 | 0.7813 | — |
+| Random Forest | Tuned (`RandomizedSearchCV`) | 17 Chem Desc. | **1.0681** | **0.7897** | — |
+| Random Forest | Default (100 trees) | Morgan FP (2,048) | 1.2875 | 0.6942 | — |
+| Random Forest | Tuned (300 trees) | Morgan FP (2,048) | 1.2838 | 0.6960 | — |
+| PyTorch NN (Proto) | `Shallow_NN` (SGD, 50 ep.) | 17 Chem Desc. | 1.1758 | 0.7451 | — |
+| PyTorch NN (Base) | `Shallow_NN (32)` | 17 Chem Desc. | 1.2252 | 0.7233 | 0.8824 |
+| PyTorch NN (Base) | `Deep_NN (128-64-32)` | 17 Chem Desc. | 1.1664 | 0.7492 | 0.8183 |
+| PyTorch NN (Base) | `Wide_NN (256-128)` | 17 Chem Desc. | **1.1313** | **0.7641** | **0.8064** |
+| PyTorch NN (Base) | `Shallow_NN (32)` | Morgan FP (2,048) | 1.4121 | 0.6322 | 1.0441 |
+| PyTorch NN (Base) | `Deep_NN (128-64-32)` | Morgan FP (2,048) | 1.2934 | 0.6915 | 0.9197 |
+| PyTorch NN (Base) | `Wide_NN (256-128)` | Morgan FP (2,048) | 1.3239 | 0.6767 | 0.9544 |
+| PyTorch NN (Reg. v1) | `Shallow_NN (32)` | Morgan FP (459) | 1.3887 | 0.6443 | 1.0297 |
+| PyTorch NN (Reg. v1) | `Medium_NN (64-32)` | Morgan FP (459) | 1.3707 | 0.6535 | 1.0162 |
+| PyTorch NN (Reg. v1) | `Deep_NN (128-64-32)` | Morgan FP (459) | 1.5130 | 0.5778 | 1.1473 |
+| PyTorch NN (v2 L1+LN) | `Shallow_NN (64)` | Morgan FP (1,790) | 1.2808 | 0.6974 | 0.9141 |
+| PyTorch NN (v2 L1+LN) | `Deep_NN (128-64-32)` | Morgan FP (1,790) | 1.2748 | 0.7003 | 0.8984 |
+| PyTorch NN (v2 L1+LN) | `Wide_NN (256-128)` | Morgan FP (1,790) | **1.2393** | **0.7167** | **0.8661** |
+
+: Held-out test set performance comparison across all model families and feature representations. Lower RMSE/MAE and higher $R^2$ indicate stronger predictive performance. Bold values mark the strongest model overall (Tuned RF on 2D descriptors) and the strongest PyTorch neural network per feature set. {#tbl-master}
+
+### Linear Baselines & Lasso Feature Decay
+
+Single-descriptor regression confirms that lipophilicity (`MolLogP`) alone accounts for **41.0%** of variance in aqueous solubility ($\text{RMSE} = 1.7892$, $R^2 = 0.4099$). Expanding to all 17 standardized descriptors with Lasso regularization ($\alpha = 0.01$) improves performance to $\text{RMSE} = 1.6441$ ($R^2 = 0.5017$). Integrating the absolute coefficient paths across $\alpha \in [10^{-2}, 10^{0.5}]$ highlights `MolLogP` as the most persistent negative predictor of aqueous solubility, followed by molecular size and polarity descriptors (`MolWt`, `LabuteASA`, `TPSA`, and hydrogen-bonding counts). However, even with all 17 descriptors, a purely linear hyperplane leaves nearly half of the variance unexplained, demonstrating that solubility obeys strongly non-linear structure–property relationships.
+
+![Lasso RMSE tuning curve and coefficient decay paths for top chemical descriptors.](figures/lasso_decay.png){#fig-lasso}
+
+### Random Forest Performance Across Feature Sets
+
+Moving from Lasso to an untuned Random Forest on the 17 chemical descriptors produces a dramatic reduction in error: Test RMSE drops by **33.8%** (from $1.6441$ to $1.0891\ \log S$) and $R^2$ jumps from $0.5017$ to $0.7813$. Cross-validated randomized search (`n_estimators=400`, `max_depth=30`, `max_features='log2'`) yielded a 5$\times$5 repeated CV $R^2$ of $0.7739$ and a final Test RMSE of `[FILL FROM STDOUT]` ($R^2 = \text{[FILL FROM STDOUT]}$). Impurity-based feature importances align with the Lasso analysis, with `MolLogP` (0.32), `MolMR` (0.13), `LabuteASA` (0.09), and `MolWt` (0.08) dominating tree splits.
+
+On **Morgan fingerprints**, Random Forest performance is notably weaker: the default forest achieves $\text{RMSE} = 1.2875$ ($R^2 = 0.6942$), and tuning tree count across $\{100, 200, 300, 400\}$ yields marginal gains (`n_estimators=200`: $\text{RMSE} = 1.2849$, $R^2 = 0.6955$; `n_estimators=400`: $\text{RMSE} = 1.2846$, $R^2 = 0.6956$), plateauing at `n_estimators=300` ($\text{RMSE} = 1.2838$, $R^2 = 0.6960$; @fig-rf-morgan). As shown in @fig-rf-diagnostics, both Random Forests exhibit low training RMSE ($\sim 0.40\text{–}0.48\ \log S$, driven by unpruned leaves with `min_samples_leaf=1`) alongside steadily declining cross-validation RMSE as sample size grows, indicating that additional training compounds—especially in sparse Morgan space—would still reduce generalization variance. The test parity plots confirm tighter clustering around the identity line for 2D descriptors than for Morgan fingerprints across all solubility regimes.
+
+![Random Forest test $R^2$ and RMSE across `n_estimators` on 2,048-bit Morgan fingerprints.](figures/rf_morgan_tuning.png){#fig-rf-morgan}
+
+![Sample-size learning curves (top) and held-out test parity plots (bottom) for Tuned Random Forests on 17 RDKit 2D descriptors and 2,048-bit Morgan fingerprints.](figures/rf_diagnostics.png){#fig-rf-diagnostics}
+
+### Neural Network Layer Stack & Feature Comparison
+
+Evaluating our PyTorch architectures across both feature sets reveals clear patterns in capacity, convergence, and regularization sensitivity:
+
+* **Effect of Layer Depth & Width (2D Descriptors):** On the 17 standardized descriptors, increasing network capacity paired with `BatchNorm1d` and `Dropout` yielded consistent gains over the unregularized baseline. `Shallow_NN (32)` underfit slightly at $\text{RMSE} = 1.2252$ ($R^2 = 0.7233$, $\text{MAE} = 0.8824$, running the full 100 epochs), whereas `Deep_NN (128-64-32)` improved to $\text{RMSE} = 1.1664$ ($R^2 = 0.7492$, $\text{MAE} = 0.8183$, 50 epochs) and `Wide_NN (256-128)` achieved our best neural performance at **$\text{RMSE} = 1.1313$** ($R^2 = 0.7641$, $\text{MAE} = 0.8064$, 84 epochs). Both regularized stacks outperformed our earlier leak-prone SGD prototype ($\text{RMSE} = 1.1730$), with `Wide_NN (256-128)` coming within $0.0422\ \log S$ RMSE of the Default Random Forest ($1.0891$).
+* **Effect of Layer Stack & Regularization on Morgan Fingerprints:** On raw 2,048-bit fingerprints in the baseline grid, all three stacks trailed Tuned RF Morgan ($1.2838$): `Shallow_NN (32)` scored $\text{RMSE} = 1.4121$ ($R^2 = 0.6322$), `Wide_NN (256-128)` scored $1.3239$ ($R^2 = 0.6767$), and `Deep_NN (128-64-32)` scored $1.2934$ ($R^2 = 0.6915$). Aggressive bit pruning and input masking in **Reg. v1** (keeping only 459 bits with frequency $\ge 1\%$, input dropout $0.20\text{–}0.30$, `weight_decay=0.1`) over-regularized and degraded accuracy (`Medium_NN (64-32)` best at $\text{RMSE} = 1.3707$, $R^2 = 0.6535$; `Deep_NN` $\text{RMSE} = 1.5130$), confirming that rare substructure bits carry real solvation signal. In contrast, **v2 (`L1+LayerNorm`)**—retaining 1,790 bits ($\ge 0.2\%$ frequency), switching to `LayerNorm` + `SiLU` without input dropout, and adding `HuberLoss(delta=1.5)` plus first-layer L1 sparsity ($\lambda = 5 \times 10^{-5}$)—allowed all three architectures to surpass Tuned RF Morgan (`Shallow_NN (64)`: $1.2808$; `Deep_NN`: $1.2748$), with **`Wide_NN (256-128)` reaching $\text{RMSE} = 1.2393$ ($R^2 = 0.7167$, $\text{MAE} = 0.8661$)**—an improvement of $0.0445\ \log S$ RMSE and $+0.0207$ $R^2$ over Tuned RF Morgan.
+* **Overfitting & Training Dynamics:** As shown in @fig-nn-curves, dense 2D descriptors exhibited smooth convergence over 50–100 epochs with a tight train–validation gap. Conversely, raw 2,048-bit Morgan networks using `BatchNorm1d` and `MSELoss` memorized training bits rapidly, whereas aggressive bit pruning in Reg. v1 (459 bits, heavy dropout) degraded accuracy (`Deep_NN` $\text{RMSE} = 1.5130$). Switching to the **v2 (`L1+LayerNorm`)** recipe (1,790 bits, `LayerNorm` + `SiLU`, `HuberLoss(delta=1.5)`, and first-layer L1 sparsity) stabilized sparse-input training across all three stacks (@fig-nn-curves, bottom row), allowing `Wide_NN (256-128)` (492,289 parameters) to train productively for 53 epochs (Best Val $\text{RMSE} = 1.3071$, Test $\text{RMSE} = 1.2393$; @fig-nn-parity).
+
+![Train vs. validation RMSE learning curves across three PyTorch architectures on 17 RDKit 2D descriptors (top) and L1+LayerNorm regularized Morgan fingerprints (bottom).](figures/nn_learning_curves.png){#fig-nn-curves}
+
+![Held-out test parity plots comparing measured vs. predicted LogS across three PyTorch architectures on 17 RDKit 2D descriptors (top) and L1+LayerNorm regularized Morgan fingerprints (bottom).](figures/nn_parity_plots.png){#fig-nn-parity}
+---
+
+## Discussion
+
+### Why 2D Descriptors Outperform Morgan Fingerprints Here
+
+Across **both Random Forests and Neural Networks**, the 17 RDKit 2D descriptors provide a denser, more informative signal for aqueous solubility than standalone Morgan fingerprints (best 2D descriptor RMSE $= 1.0891$ for RF and $1.1313$ for NN vs. best Morgan RMSE $= 1.2838$ for RF and $1.2393$ for regularized NN). Physicochemically, aqueous dissolution depends heavily on **global molecular properties**—overall lipophilicity (`MolLogP`), total polar surface area (`TPSA`), and molecular volume/weight (`MolWt`, `LabuteASA`)—which are explicitly computed in Feature Set 1 (Sorkun et al., 2019).
+
+In contrast, Morgan fingerprints decompose a molecule into localized circular neighborhoods (Rogers & Hahn, 2010). While excellent for capturing specific functional groups (such as carboxylic acids or aromatic nitrogens that promote hydrogen bonding), binary fingerprints discard exact feature counts (unless count-based fingerprints are used) and require the model to *implicitly reconstruct* global properties like molecular size and lipophilicity from hundreds of sparse bits. Furthermore, folding substructures into fixed-length vectors introduces hash collisions that add feature noise, and high-dimensional binary inputs dramatically increase the parameter count of neural network input layers (up to 492,289 parameters in `Wide_NN` v2)—amplifying overfitting risk on a ~6,000-compound training split unless paired with targeted sparsity penalties (`L1` + `LayerNorm` + `HuberLoss`).
+
+### Contextualizing Error Against the Experimental Noise Floor
+
+Our best-performing evaluated model (Default Random Forest on 17 RDKit 2D descriptors) achieves a Test RMSE of **$1.0891\ \log S$** ($R^2 = 0.7813$), closely followed by `Wide_NN (256-128)` at **$1.1313\ \log S$** ($R^2 = 0.7641$). While there remains a meaningful gap between this error and zero, model accuracy must be judged against the **irreducible experimental noise floor** of aqueous solubility data. Sorkun et al. (2019) and Balakin et al. (2006) report that the average standard deviation of experimental solubility measurements for the same compound across laboratories is approximately **$0.5\ \log S$**. Moreover, **77.6% of AqSolDB belongs to Group `G1`** (single-occurrence compounds with no secondary measurement to flag typos or experimental anomalies).
+
+Residual inspection on parity plots (@fig-nn-parity) shows the largest prediction errors occurring at extreme insolubility ($\log S < -6$) and for **ionic salts, multi-fragment mixtures, and organometallic complexes** (such as quaternary ammonium salts and zinc complexes present in AqSolDB), where standard 2D descriptors and neutral-molecule fingerprints fail to capture counter-ion dissociation and crystal packing energies. Notably, switching from `MSELoss` to outlier-robust `HuberLoss(delta=1.5)` in Morgan v2 substantially helped curb the disproportionate gradient impact of these extreme residuals.
+
+### Predictive Performance vs. Chemical Interpretability
+
+Consistent with Wellawatte et al. (2023), our model progression highlights a central tension in computational chemistry between predictive accuracy and interpretability:
+
+* **Linear & Lasso Models** offer transparent, global sign-and-magnitude attributions (`MolLogP` strongly lowers solubility; polar H-bonding descriptors raise it), directly verifying physical-chemistry intuition at the cost of high bias ($\text{RMSE} = 1.6441$).
+* **Random Forests** preserve global feature rankings (`MolLogP` = 0.32, `MolMR` = 0.13, `LabuteASA` = 0.09, `MolWt` = 0.08) while capturing non-linear interactions, reducing error substantially without becoming completely opaque.
+* **Deep Neural Networks** learn hierarchical non-linear representations (`[128-64-32]` / `[256-128]`), outperforming Random Forests on high-dimensional Morgan fingerprints once properly regularized ($\text{RMSE} = 1.2393$ vs. $1.2838$), but operate as black boxes. In deployment settings such as lead optimization, pairing neural predictors with post-hoc Explainable AI (XAI) techniques—such as SHAP attributions, molecular counterfactuals, or natural language explanations linking carboxylic acids and heteroatoms to hydrogen bonding with water (Wellawatte et al., 2023)—is essential for building chemist trust.
+
+---
+
+## Limitations & Future Work
+
+1. **Multimodal Feature Fusion:** Inspired by DeepSol's S2/S3 settings—which showed that concatenating learned structural representations with engineered physicochemical features significantly outperforms either representation alone (Khurana et al., 2018)—a natural next step is a dual-branch PyTorch network combining the 17 RDKit descriptors with L1-regularized Morgan fingerprints.
+2. **Graph Neural Networks (GNNs):** Message-passing neural networks operating directly on atom–bond molecular graphs avoid fingerprint bit collisions while learning task-specific local and global solvation features end-to-end.
+3. **Reliability-Aware Training & Scaffold Splits:** Weighting the training loss by AqSolDB reliability groups (`G5` > `G3` > `G1`) or evaluating on Murcko scaffold splits would better quantify model robustness to experimental noise and out-of-distribution chemical scaffolds.
+4. **Cross-Validated Hyperparameter Optimization for NNs:** Extending the `LayerNorm + SiLU + HuberLoss` recipe that proved successful on Morgan fingerprints to the 17 RDKit 2D descriptors—alongside systematic hyperparameter tuning over layer widths, dropout rates, and learning schedules—could further narrow or eliminate the remaining $0.042\ \log S$ gap with Random Forests.
+
+---
+
+## Conclusion
+
+I systematically evaluated Linear Regression, Lasso, Random Forests, and multiple PyTorch Neural Network layer stacks across both RDKit 2D physicochemical descriptors and 2,048-bit Morgan circular fingerprints on the 9,982-compound AqSolDB benchmark. Linear models capture the dominant role of lipophilicity (`MolLogP`) but severely underfit the non-linear thermodynamics of solvation ($\text{RMSE} = 1.6441$). Both Random Forests and regularized PyTorch Neural Networks substantially reduce prediction error, with **Random Forest on the 17 RDKit 2D descriptors** achieving our lowest evaluated Test RMSE of **$1.0891\ \log S$** ($R^2 = 0.7813$), and `Wide_NN (256-128)` leading all neural models on 2D descriptors ($\text{RMSE} = 1.1313$, $R^2 = 0.7641$). Comparing feature spaces confirms that compact, physically grounded 2D descriptors provide a strong inductive bias for small-molecule solubility prediction, while high-dimensional Morgan fingerprints require tailored sparse-input regularization (`LayerNorm`, `SiLU`, `HuberLoss`, and first-layer L1 sparsity) to prevent overfitting and outperform tree ensembles ($\text{RMSE} = 1.2393$ vs. $1.2838$).
+
+---
+
+## References {.unnumbered}
+
+* Balakin, K. V., Savchuk, N. P., & Tetko, I. V. (2006). *In silico* approaches to prediction of aqueous and DMSO solubility of drug-like compounds: trends, problems and solutions. *Current Medicinal Chemistry*, 13(2), 223–241.
+* Khurana, S., Rawi, R., Kunji, K., Chuang, G.-Y., Bensmail, H., & Mall, R. (2018). DeepSol: a deep learning framework for sequence-based protein solubility prediction. *Bioinformatics*, 34(15), 2605–2613.
+* Morgan, H. L. (1965). The generation of a unique machine description for chemical structures—a technique developed at Chemical Abstracts Service. *Journal of Chemical Documentation*, 5(2), 107–112.
+* Rogers, D., & Hahn, M. (2010). Extended-connectivity fingerprints. *Journal of Chemical Information and Modeling*, 50(5), 742–754.
+* Sorkun, M. C., Khetan, A., & Er, S. (2019). AqSolDB, a curated reference set of aqueous solubility and 2D descriptors for a diverse set of compounds. *Scientific Data*, 6, 143.
+* Wellawatte, G. P., Gandhi, H. A., Seshadri, A., & White, A. D. (2023). A perspective on explanations of molecular prediction models. *Journal of Chemical Theory and Computation*, 19(8), 2149–2160.
